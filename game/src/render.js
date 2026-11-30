@@ -38,6 +38,83 @@ function outlineText(ctx, s, x, y, size, color, align = 'left') {
   ctx.fillText(s, x, y);
 }
 
+// ---- world-label placement: every floating label fully on-screen ----
+
+const LABEL_EDGE = 8;
+
+// Screen-space zones a world-space label must never cover: the HUD panels,
+// the top-center event banner / low-stat warning, the toast stack, and the
+// bottom inventory + controls bars. (Title / pause / build / shop / results
+// overlays are full-screen panels drawn after the world, so they need no zone.)
+function labelBlockedRects() {
+  return [
+    { x: 12, y: 12, w: 300, h: 128 },                            // top-left stats
+    { x: VIEW_W - 312, y: 12, w: 300, h: 220 },                 // top-right objectives
+    { x: VIEW_W / 2 - 260, y: 12, w: 520, h: 40 },              // event banner
+    { x: VIEW_W / 2 - 260, y: 56, w: 520, h: 28 },              // low-stat warning
+    { x: VIEW_W / 2 - 210, y: VIEW_H - 280, w: 420, h: 120 },   // toast stack
+    { x: VIEW_W / 2 - 310, y: VIEW_H - 106, w: 620, h: 96 },    // inventory bar
+    { x: 0, y: VIEW_H - 22, w: VIEW_W, h: 22 },                 // controls bar
+  ];
+}
+
+function rectsOverlap(ax, ay, aw, ah, b) {
+  return ax < b.x + b.w && ax + aw > b.x && ay < b.y + b.h && ay + ah > b.y;
+}
+
+// World labels are collected during the world/character draws and flushed
+// once, after every world graphic is painted, so no later tree, bush or
+// character can paint over an earlier label. flushWorldLabels places each
+// one fully inside the canvas, clear of HUD / toast / banner zones and of
+// labels already placed; a label with no clear spot is skipped for the frame.
+const pendingLabels = [];
+const placedLabels = [];
+
+function worldLabel(ctx, s, cx, cy, size, color) {
+  pendingLabels.push({ s, cx, cy, size, color });
+}
+
+function flushWorldLabels(ctx) {
+  for (const { s, cx: wantX, cy, size, color } of pendingLabels) {
+    ctx.font = `700 ${size}px Trebuchet MS, Verdana, sans-serif`;
+    const w = ctx.measureText(s).width + 10; // stroke padding
+    const h = size + 8;
+    const obstacles = labelBlockedRects().concat(placedLabels);
+    const halfW = w / 2;
+    // Horizontal clamp first: the label's centre moves, never its text.
+    const cx = Math.max(LABEL_EDGE + halfW, Math.min(VIEW_W - LABEL_EDGE - halfW, wantX));
+    const fits = (top) => {
+      if (top < LABEL_EDGE || top + h > VIEW_H - LABEL_EDGE) return false;
+      return !obstacles.some((b) => rectsOverlap(cx - halfW, top, w, h, b));
+    };
+    // Try the requested spot, then nudge down past each blocking zone or
+    // placed label, then nudge up; skip the label if nothing fits.
+    let top = cy - h / 2;
+    if (top < LABEL_EDGE) top = LABEL_EDGE;
+    if (!fits(top)) {
+      let down = top;
+      for (let i = 0; i < 10 && !fits(down); i++) {
+        const hit = obstacles.find((b) => rectsOverlap(cx - halfW, down, w, h, b));
+        if (!hit) break;
+        down = hit.y + hit.h + 6;
+      }
+      if (fits(down)) top = down;
+      else {
+        let up = top;
+        for (let i = 0; i < 10 && !fits(up); i++) {
+          const hit = obstacles.find((b) => rectsOverlap(cx - halfW, up, w, h, b));
+          if (!hit) break;
+          up = hit.y - h - 6;
+        }
+        if (fits(up)) top = up;
+        else continue; // no clear spot — never draw half a label
+      }
+    }
+    outlineText(ctx, s, cx, top + h / 2, size, color, 'center');
+    placedLabels.push({ x: cx - halfW, y: top, w, h });
+  }
+}
+
 // ---- terrain ----
 
 function drawGround(ctx, cam, world, phase, t) {
@@ -134,7 +211,7 @@ function drawWorldObjects(ctx, cam, world, state, t) {
   ctx.fillStyle = '#f39c12';
   ctx.fillRect(cx - 62, cy - 18, 22, 18);
   ctx.fillRect(cx + 40, cy - 18, 22, 18);
-  text(ctx, 'RUINED CABIN', cx, cy - 92, 11, '#f5e6c8', 'center');
+  worldLabel(ctx, 'RUINED CABIN', cx, cy - 92, 11, '#f5e6c8');
   ctx.strokeStyle = '#3a2a18'; ctx.lineWidth = 2;
   for (let i = 0; i < 4; i++) { ctx.beginPath(); ctx.moveTo(cx - 75, cy - 28 + i * 18); ctx.lineTo(cx + 75, cy - 28 + i * 18); ctx.stroke(); }
 
@@ -154,7 +231,7 @@ function drawWorldObjects(ctx, cam, world, state, t) {
       drawPine(ctx, sx, sy, p.h, p.kind, t * 0.5 + p.sway, phase);
     }
     if (p.hits > 0 && p.hits < 3) {
-      outlineText(ctx, `${3 - p.hits} hits left`, sx, sy - p.h - 14, 11, '#ffe08a', 'center');
+      worldLabel(ctx, `${3 - p.hits} hits left`, sx, sy - p.h - 14, 11, '#ffe08a');
     }
   }
 
@@ -165,7 +242,7 @@ function drawWorldObjects(ctx, cam, world, state, t) {
     ctx.beginPath(); ctx.ellipse(sx, sy, r.r, r.r * 0.7, 0.2, 0, Math.PI * 2); ctx.fill();
     ctx.fillStyle = '#a8adb5';
     ctx.beginPath(); ctx.ellipse(sx - r.r * 0.25, sy - r.r * 0.25, r.r * 0.5, r.r * 0.3, 0.2, 0, Math.PI * 2); ctx.fill();
-    if (r.hits > 0 && r.hits < 3) outlineText(ctx, `${3 - r.hits}`, sx, sy - r.r - 10, 11, '#ffe08a', 'center');
+    if (r.hits > 0 && r.hits < 3) worldLabel(ctx, `${3 - r.hits}`, sx, sy - r.r - 10, 11, '#ffe08a');
   }
 
   for (const b of world.bushes) {
@@ -181,7 +258,7 @@ function drawWorldObjects(ctx, cam, world, state, t) {
         const a = i * 1.7;
         ctx.beginPath(); ctx.arc(sx + Math.cos(a) * 11, sy + Math.sin(a) * 8 - 2, 4, 0, Math.PI * 2); ctx.fill();
       }
-      outlineText(ctx, `berries x${b.berries}`, sx, sy - b.r - 12, 11, '#ffd1d1', 'center');
+      worldLabel(ctx, `berries x${b.berries}`, sx, sy - b.r - 12, 11, '#ffd1d1');
     }
   }
 
@@ -236,7 +313,7 @@ function drawStructures(ctx, cam, state, t) {
       ctx.beginPath(); ctx.moveTo(sx - 40, sy + 18); ctx.lineTo(sx - 34, sy - 30); ctx.lineTo(sx - 8, sy + 18); ctx.closePath(); ctx.fill();
       ctx.fillStyle = '#a8c686';
       for (let i = 0; i < 5; i++) { ctx.fillRect(sx - 36 + i * 15, sy - 22 + i * 8, 12, 4); }
-      text(ctx, 'LEAN-TO', sx, sy - 42, 11, '#f5e6c8', 'center');
+      worldLabel(ctx, 'LEAN-TO', sx, sy - 42, 11, '#f5e6c8');
     } else if (s.id === 'spikewall') {
       ctx.strokeStyle = '#8a5a2b'; ctx.lineWidth = 5;
       for (let i = -2; i <= 2; i++) {
@@ -245,7 +322,7 @@ function drawStructures(ctx, cam, state, t) {
         ctx.fillStyle = '#d5d8dc';
         ctx.beginPath(); ctx.moveTo(bx - 5, sy - 20); ctx.lineTo(bx, sy - 32); ctx.lineTo(bx + 5, sy - 20); ctx.closePath(); ctx.fill();
       }
-      text(ctx, 'SPIKE WALL', sx, sy - 44, 11, '#f5e6c8', 'center');
+      worldLabel(ctx, 'SPIKE WALL', sx, sy - 44, 11, '#f5e6c8');
     } else if (s.id === 'palisade') {
       ctx.fillStyle = '#6b4a2f';
       for (let i = -3; i <= 3; i++) {
@@ -255,17 +332,17 @@ function drawStructures(ctx, cam, state, t) {
       }
       ctx.fillStyle = '#4a3423';
       ctx.fillRect(sx - 60, sy - 18, 120, 6);
-      text(ctx, 'PALISADE', sx, sy - 68, 11, '#f5e6c8', 'center');
+      worldLabel(ctx, 'PALISADE', sx, sy - 68, 11, '#f5e6c8');
     } else if (s.id === 'fishtrap') {
       ctx.strokeStyle = '#8a5a2b'; ctx.lineWidth = 3;
       ctx.beginPath(); ctx.ellipse(sx, sy, 20, 12, 0, 0, Math.PI * 2); ctx.stroke();
       ctx.beginPath(); ctx.moveTo(sx - 20, sy); ctx.lineTo(sx + 20, sy); ctx.stroke();
-      text(ctx, 'FISH TRAP', sx, sy - 24, 11, '#f5e6c8', 'center');
+      worldLabel(ctx, 'FISH TRAP', sx, sy - 24, 11, '#f5e6c8');
     } else if (s.id === 'snare') {
       ctx.strokeStyle = '#d5d8dc'; ctx.lineWidth = 2;
       ctx.beginPath(); ctx.arc(sx, sy, 12, 0, Math.PI * 2); ctx.stroke();
       ctx.beginPath(); ctx.moveTo(sx, sy - 12); ctx.lineTo(sx, sy - 26); ctx.stroke();
-      text(ctx, 'SNARE', sx, sy - 34, 11, '#f5e6c8', 'center');
+      worldLabel(ctx, 'SNARE', sx, sy - 34, 11, '#f5e6c8');
     } else if (s.id === 'watchtower') {
       ctx.fillStyle = '#6b4a2f';
       ctx.fillRect(sx - 22, sy - 10, 8, 30);
@@ -273,14 +350,14 @@ function drawStructures(ctx, cam, state, t) {
       ctx.fillRect(sx - 30, sy - 34, 60, 26);
       ctx.fillStyle = '#4a3423';
       ctx.beginPath(); ctx.moveTo(sx - 36, sy - 32); ctx.lineTo(sx, sy - 56); ctx.lineTo(sx + 36, sy - 32); ctx.closePath(); ctx.fill();
-      text(ctx, 'WATCHTOWER', sx, sy - 68, 11, '#f5e6c8', 'center');
+      worldLabel(ctx, 'WATCHTOWER', sx, sy - 68, 11, '#f5e6c8');
     }
   }
   // Camp marker flag.
   ctx.fillStyle = '#c0392b';
   ctx.fillRect(camp.x - cam.x, camp.y - cam.y - 60, 3, 26);
   ctx.beginPath(); ctx.moveTo(camp.x - cam.x + 3, camp.y - cam.y - 60); ctx.lineTo(camp.x - cam.x + 24, camp.y - cam.y - 53); ctx.lineTo(camp.x - cam.x + 3, camp.y - cam.y - 46); ctx.closePath(); ctx.fill();
-  text(ctx, 'CAMP', camp.x - cam.x, camp.y - cam.y - 70, 11, '#f5e6c8', 'center');
+  worldLabel(ctx, 'CAMP', camp.x - cam.x, camp.y - cam.y - 70, 11, '#f5e6c8');
 }
 
 function drawFire(ctx, cam, state, t) {
@@ -295,7 +372,7 @@ function drawFire(ctx, cam, state, t) {
     }
     ctx.fillStyle = '#3a2a18';
     ctx.beginPath(); ctx.ellipse(sx, sy, 18, 12, 0, 0, Math.PI * 2); ctx.fill();
-    outlineText(ctx, 'FIRE PIT — press F (5 wood, 3 stone)', sx, sy + 40, 12, '#ffe08a', 'center');
+    worldLabel(ctx, 'FIRE PIT — press F (5 wood, 3 stone)', sx, sy + 40, 12, '#ffe08a');
     return;
   }
   const sx = fire.x - cam.x, sy = fire.y - cam.y;
@@ -332,7 +409,7 @@ function drawFire(ctx, cam, state, t) {
   rr(ctx, sx - 34, sy + 22, 68, 9, 4); ctx.fill();
   ctx.fillStyle = fuel > 0.35 ? '#f39c12' : '#e74c3c';
   rr(ctx, sx - 32, sy + 24, 64 * fuel, 5, 2); ctx.fill();
-  text(ctx, `FIRE ${Math.round(fire.fuel)}%`, sx, sy + 42, 11, '#ffe08a', 'center');
+  worldLabel(ctx, `FIRE ${Math.round(fire.fuel)}%`, sx, sy + 42, 11, '#ffe08a');
 }
 
 // ---- characters ----
@@ -387,7 +464,7 @@ function drawArka(ctx, cam, player, t, aimAngle) {
     ctx.beginPath(); ctx.arc(hx + Math.cos(armA) * 20, hy + Math.sin(armA) * 20, 7, 0, Math.PI * 2); ctx.fill();
   }
   // Name tag + swing arc.
-  outlineText(ctx, 'ARKA', sx, sy - 40 - bob, 12, '#ffffff', 'center');
+  worldLabel(ctx, 'ARKA', sx, sy - 40 - bob, 12, '#ffffff');
   if (player.swing > 0) {
     ctx.strokeStyle = 'rgba(255,224,138,0.9)'; ctx.lineWidth = 4;
     ctx.beginPath(); ctx.arc(sx, sy - 6, 34, aimAngle - 1.1, aimAngle + 0.4); ctx.stroke();
@@ -429,9 +506,9 @@ function drawWolf(ctx, cam, wolf, t) {
   }
   // Name + mood label — the judge must be able to tell them apart.
   const moodColor = wolf.mood === 'LUNGING' ? '#ff5a4a' : wolf.mood === 'HOWLING' ? '#f39c12' : '#ffd1d1';
-  outlineText(ctx, `${wolf.name} — ${wolf.mood}`, sx, sy - 38, 12, moodColor, 'center');
+  worldLabel(ctx, `${wolf.name} — ${wolf.mood}`, sx, sy - 38, 12, moodColor);
   if (wolf.mood === 'LUNGING') {
-    outlineText(ctx, 'LUNGE! dodge now', sx, sy - 54, 12, '#ff5a4a', 'center');
+    worldLabel(ctx, 'LUNGE! dodge now', sx, sy - 54, 12, '#ff5a4a');
   }
 }
 
@@ -448,14 +525,18 @@ function drawTrader(ctx, cam, trader, t) {
   ctx.beginPath(); ctx.arc(sx, sy - 14, 8, 0, Math.PI); ctx.fill();
   ctx.fillStyle = '#5b2c6f';
   ctx.beginPath(); ctx.moveTo(sx - 14, sy - 24); ctx.lineTo(sx + 14, sy - 24); ctx.lineTo(sx + 10, sy - 34); ctx.lineTo(sx - 10, sy - 34); ctx.closePath(); ctx.fill();
-  outlineText(ctx, 'OLD FEN — TRADER', sx, sy - 44, 12, '#f9e79f', 'center');
+  worldLabel(ctx, 'OLD FEN — TRADER', sx, sy - 44, 12, '#f9e79f');
   if (trader.barkTime > 0) {
     const bw = 250;
+    // Clamp the speech bubble fully inside the canvas, below the top HUD.
+    const bx = Math.max(LABEL_EDGE, Math.min(VIEW_W - LABEL_EDGE - bw, sx - bw / 2));
+    const by = Math.max(60, Math.min(VIEW_H - 130, sy - 96));
+    const tipX = Math.max(bx + 12, Math.min(bx + bw - 12, sx));
     ctx.fillStyle = 'rgba(255,250,230,0.95)';
-    rr(ctx, sx - bw / 2, sy - 96, bw, 34, 10); ctx.fill();
+    rr(ctx, bx, by, bw, 34, 10); ctx.fill();
     ctx.fillStyle = '#333';
-    ctx.beginPath(); ctx.moveTo(sx - 8, sy - 62); ctx.lineTo(sx + 8, sy - 62); ctx.lineTo(sx, sy - 50); ctx.closePath(); ctx.fill();
-    text(ctx, trader.bark, sx, sy - 79, 12, '#333', 'center');
+    ctx.beginPath(); ctx.moveTo(tipX - 8, by + 34); ctx.lineTo(tipX + 8, by + 34); ctx.lineTo(tipX, by + 46); ctx.closePath(); ctx.fill();
+    text(ctx, trader.bark, bx + bw / 2, by + 17, 12, '#333', 'center');
   }
 }
 
@@ -470,7 +551,7 @@ function drawRabbit(ctx, cam, rabbit, t) {
   ctx.beginPath(); ctx.ellipse(sx + 11 * rabbit.dir, sy - 16 - hop, 2.5, 7, rabbit.dir * 0.2, 0, Math.PI * 2); ctx.fill();
   ctx.fillStyle = '#1a1a1a';
   ctx.beginPath(); ctx.arc(sx + 11 * rabbit.dir, sy - 7 - hop, 1.4, 0, Math.PI * 2); ctx.fill();
-  outlineText(ctx, 'PIP', sx, sy - 28 - hop, 11, '#ffffff', 'center');
+  worldLabel(ctx, 'PIP', sx, sy - 28 - hop, 11, '#ffffff');
 }
 
 // ---- particles: rain, fireflies, leaves, embers ----
@@ -821,6 +902,8 @@ function drawGameOver(ctx, state) {
 export function render(ctx, state, t) {
   const cam = state.camera;
   const { phase } = clockPhase(state.dayTime);
+  pendingLabels.length = 0;
+  placedLabels.length = 0;
   ctx.clearRect(0, 0, VIEW_W, VIEW_H);
   drawGround(ctx, cam, state.world, phase, t);
   drawWorldObjects(ctx, cam, state.world, state, t);
@@ -829,6 +912,7 @@ export function render(ctx, state, t) {
   for (const w of state.wolves) drawWolf(ctx, cam, w, t);
   drawArka(ctx, cam, state.player, t, state.aimAngle);
   drawParticles(ctx, cam, state, t);
+  flushWorldLabels(ctx);
   drawLighting(ctx, state, cam);
   // Aim indicator.
   if (state.mode === 'play') {
