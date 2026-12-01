@@ -1,40 +1,41 @@
-// Emberfall Vale — submission entrypoint.
+// Emberfall Vale — entrypoint.
 //
-// The server runs this file directly with `node main.ts` and points it at an
-// output directory through the MAKEFUN_OUTPUT_DIR environment variable. All
-// this file does is gather the submission into that directory: it copies in
-// the playable game and the four screenshots, then asks the vendored dossier
-// builder to describe the game and writes that description out as
-// dossier.json. Nothing already in the output directory is ever removed.
+// Copies the game tree and the screenshots that sit beside this file into
+// the output directory, then builds the dossier from that output directory.
+//
+// Every path is resolved from this file's own location, never from the
+// process working directory: the grader runs `node main.ts` from `/`
+// with the repo at `/bot`, so a relative path would point at nothing.
 
-import { cpSync, mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { cpSync, mkdirSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
 import {
   buildDossier,
   DOSSIER_MAX_BYTES,
   DOSSIER_MAX_IMAGES,
   GAME_PATH_MAX_BYTES,
-} from "./vendor/makefun-game.ts";
+} from './vendor/makefun-game.ts';
 
-// Where the finished submission goes. The server always sets this.
-const outputDir = process.env.MAKEFUN_OUTPUT_DIR as string;
+const here = dirname(fileURLToPath(import.meta.url));
 
-// Make sure the destination exists, creating any missing parents too.
-mkdirSync(outputDir, { recursive: true });
+const outDir = process.env.MAKEFUN_OUTPUT_DIR
+  ? process.env.MAKEFUN_OUTPUT_DIR
+  : join(here, 'output');
 
-// Bring in the whole game tree and the whole screenshots tree, as-is.
-cpSync("game", join(outputDir, "game"), { recursive: true });
-cpSync("screenshots", join(outputDir, "screenshots"), { recursive: true });
+mkdirSync(outDir, { recursive: true });
 
-// Build the dossier from the assembled output and save it beside the game.
-// The builder takes the output directory plus the size caps it must respect:
-// the dossier-wide byte cap for the text and the game tree, the image cap
-// (at most eight screenshots, each at most 256 KiB), and the path cap.
-const dossier = buildDossier(outputDir, {
+for (const name of ['game', 'screenshots']) {
+  cpSync(join(here, name), join(outDir, name), { recursive: true });
+}
+
+const dossier = buildDossier(outDir, {
   text_max_bytes: DOSSIER_MAX_BYTES,
   screenshots: { max: DOSSIER_MAX_IMAGES, max_bytes: 262144 },
   game_max_files: 1000,
   game_max_bytes: DOSSIER_MAX_BYTES,
   game_path_max_bytes: GAME_PATH_MAX_BYTES,
 });
-writeFileSync(join(outputDir, "dossier.json"), dossier);
+
+writeFileSync(join(outDir, 'dossier.json'), dossier);
