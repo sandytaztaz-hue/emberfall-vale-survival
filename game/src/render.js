@@ -1118,7 +1118,18 @@ function drawPlayer(ctx, state, time, cam) {
     ellipse(ctx, 0, -34, 20, 32);
   }
   ctx.restore();
+  let shelterClose = false;
+  for (const st of (state.structures || [])) {
+    const kind = String(st.id || st.type || st.kind || '').toLowerCase().replace(/[-_\s]/g, '');
+    if (kind !== 'leanto' && kind !== 'shelter') continue;
+    const sx = (st.x - cam.x) - x;
+    const sy = (st.y - cam.y) - y;
+    // Fire only when the two requested name boxes would actually overlap:
+    // the shelter tag sits 66 above its base, the hero tag 92 above his feet.
+    if (Math.abs(sx) < 60 && Math.abs(sy + 26) < 21) { shelterClose = true; break; }
+  }
   queueLabel('ARKA', x, y - 92, 13, '#ffffff');
+  if (shelterClose) reservedRects.push({ x: x - 22, y: y - 78, w: 60, h: 82 });
 }
 
 // ---------------------------------------------------------------------------
