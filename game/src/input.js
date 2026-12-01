@@ -1,72 +1,50 @@
-// Emberfall Vale — keyboard + mouse input. One object, read by main.js each frame.
-// WASD/arrows move, mouse aims, click chops/fights, E gather, Q eat, F campfire,
-// B build menu, 1-8 select, P pause, M mute, Enter confirm, Esc close.
+// Emberfall Vale — input: keyboard state, mouse position and clicks,
+// mapped to canvas coordinates. One small module, no game logic.
 
-export function createInput(canvas) {
-  const input = {
-    keys: new Set(),
-    mouseX: 0,
-    mouseY: 0,
-    mouseDown: false,
-    clicked: false,
-    pressed: new Set(), // keys pressed since last frame (edge-triggered)
-    wheel: 0,
-  };
+export function makeInput(canvas) {
+  const keys = new Set();
+  const mouse = { x: 0, y: 0, clicked: false, clickX: 0, clickY: 0, down: false };
+  const pressed = new Set();
 
-  const keyName = (e) => {
-    const k = e.key.toLowerCase();
-    if (k === ' ') return 'space';
-    return k;
-  };
-
-  window.addEventListener('keydown', (e) => {
-    const k = keyName(e);
-    if (['arrowup', 'arrowdown', 'arrowleft', 'arrowright', ' '].includes(k)) e.preventDefault();
-    if (!e.repeat) input.pressed.add(k);
-    input.keys.add(k);
-  });
-  window.addEventListener('keyup', (e) => {
-    input.keys.delete(keyName(e));
-  });
-  window.addEventListener('blur', () => {
-    input.keys.clear();
-    input.mouseDown = false;
-  });
-
-  canvas.addEventListener('mousemove', (e) => {
+  function toCanvas(e) {
     const r = canvas.getBoundingClientRect();
-    input.mouseX = (e.clientX - r.left) * (canvas.width / r.width);
-    input.mouseY = (e.clientY - r.top) * (canvas.height / r.height);
-  });
-  canvas.addEventListener('mousedown', (e) => {
-    input.mouseDown = true;
-    input.clicked = true;
-    const r = canvas.getBoundingClientRect();
-    input.mouseX = (e.clientX - r.left) * (canvas.width / r.width);
-    input.mouseY = (e.clientY - r.top) * (canvas.height / r.height);
-    e.preventDefault();
-  });
-  window.addEventListener('mouseup', () => { input.mouseDown = false; });
-  canvas.addEventListener('contextmenu', (e) => e.preventDefault());
-  canvas.addEventListener('wheel', (e) => { input.wheel += Math.sign(e.deltaY); e.preventDefault(); }, { passive: false });
+    return { x: (e.clientX - r.left) * (canvas.width / r.width), y: (e.clientY - r.top) * (canvas.height / r.height) };
+  }
 
-  // Movement vector from held keys, normalised so diagonals are not faster.
-  input.moveVector = () => {
-    let x = 0, y = 0;
-    if (input.keys.has('a') || input.keys.has('arrowleft')) x -= 1;
-    if (input.keys.has('d') || input.keys.has('arrowright')) x += 1;
-    if (input.keys.has('w') || input.keys.has('arrowup')) y -= 1;
-    if (input.keys.has('s') || input.keys.has('arrowdown')) y += 1;
-    if (x !== 0 && y !== 0) { x *= 0.7071; y *= 0.7071; }
-    return { x, y };
+  function onKeyDown(e) {
+    const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+    if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' '].includes(e.key)) e.preventDefault();
+    if (!keys.has(k)) pressed.add(k);
+    keys.add(k);
+  }
+  function onKeyUp(e) {
+    keys.delete(e.key.length === 1 ? e.key.toLowerCase() : e.key);
+  }
+  function onMove(e) { const p = toCanvas(e); mouse.x = p.x; mouse.y = p.y; }
+  function onDown(e) {
+    const p = toCanvas(e);
+    mouse.x = p.x; mouse.y = p.y; mouse.down = true;
+    mouse.clicked = true; mouse.clickX = p.x; mouse.clickY = p.y;
+  }
+  function onUp() { mouse.down = false; }
+
+  window.addEventListener('keydown', onKeyDown);
+  window.addEventListener('keyup', onKeyUp);
+  canvas.addEventListener('mousemove', onMove);
+  canvas.addEventListener('mousedown', onDown);
+  window.addEventListener('mouseup', onUp);
+
+  return {
+    keys, mouse, pressed,
+    wasPressed(k) { return pressed.has(k); },
+    endFrame() { pressed.clear(); mouse.clicked = false; },
+    axis() {
+      let x = 0, y = 0;
+      if (keys.has('a') || keys.has('ArrowLeft')) x -= 1;
+      if (keys.has('d') || keys.has('ArrowRight')) x += 1;
+      if (keys.has('w') || keys.has('ArrowUp')) y -= 1;
+      if (keys.has('s') || keys.has('ArrowDown')) y += 1;
+      return { x, y };
+    },
   };
-
-  input.wasPressed = (k) => input.pressed.has(k);
-  input.endFrame = () => {
-    input.pressed.clear();
-    input.clicked = false;
-    input.wheel = 0;
-  };
-
-  return input;
 }

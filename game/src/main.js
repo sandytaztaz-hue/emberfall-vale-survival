@@ -1,679 +1,317 @@
-// Emberfall Vale — game loop and states: title / play / pause / build / shop / results / gameover.
-// Wires input, entities, crafting, audio, save slots and the ?shot= staging together.
+// Emberfall Vale — Arka's Dusk Siege: game loop, rules and screens.
+// Day: gather. Dusk: build. Night: defend. Dawn: score, trade, go again.
+// Staged shots (?shot=siege|gather|night|dawn&seed=N) freeze the rules
+// and pose the valley so screenshots are deterministic renders.
 
-import { VIEW_W, VIEW_H, WORLD_W, WORLD_H, DAY_LENGTH_S, TOTAL_NIGHTS, PLAYER, SCORE, RECIPES, UPGRADES, NIGHT_EVENTS, OBJECTIVES } from './config.js';
-import { createWorld, clockPhase, isNight, clamp, dist, nearestNode } from './world.js';
-import { createPlayer, spawnWolves, createTrader, createRabbit, updateWolf, updateRabbit } from './entities.js';
-import { craft, eatFood, feedFire, buyUpgrade, checkObjectives, objectivesDone } from './crafting.js';
-import { render } from './render.js';
-import { createInput } from './input.js';
-import { loadSaves, saveSlot, snapshotState, restoreSnapshot, recordNightScore } from './save.js';
-import { applyShot } from './shots.js';
-import * as audio from './audio.js';
+import { VIEW_W, VIEW_H, SEED_DEFAULT, NIGHTS_TOTAL, CRAFTABLES } from './config.js';
+import { makeWorld, phaseFor } from './world.js';
+import { makeHero, makeScout, makePup, makeWolfPack, makeDeer, makeFire, makeStructures, updateWolf, updateFire } from './entities.js';
+import { craft, nightScore } from './crafting.js';
+import { makeAudio } from './audio.js';
+import { makeInput } from './input.js';
+import { saveGame } from './save.js';
+import { drawScene } from './render.js';
+import { stageShot } from './shots.js';
 
 const canvas = document.getElementById('game');
 const ctx = canvas.getContext('2d');
 const statusEl = document.getElementById('status');
 
-function resize() {
-  canvas.width = VIEW_W;
-  canvas.height = VIEW_H;
-}
-resize();
+const params = new URLSearchParams(location.search);
+const seed = Number(params.get('seed') || SEED_DEFAULT);
+const shot = params.get('shot');
 
-const input = createInput(canvas);
-
-function freshState(seed) {
-  const world = createWorld(seed);
-  const state = {
-    seed,
-    world,
-    player: createPlayer(world),
-    wolves: [],
-    trader: createTrader(world),
-    rabbit: createRabbit(world),
-    fire: { lit: false, fuel: 0, x: world.camp.x, y: world.camp.y, radius: 220, burnRate: 1 },
-    structures: [],
-    mode: 'title',
-    prevMode: 'play',
+function newState() {
+  return {
+    world: makeWorld(seed),
+    hero: makeHero(),
+    scout: makeScout(),
+    pup: makePup(),
+    wolves: makeWolfPack(),
+    deer: makeDeer(),
+    fire: makeFire(),
+    structures: makeStructures(),
+    inv: { timber: 2, stone: 1, berries: 2, meat: 0, torch: 1, axe: 1, rope: 1, herbs: 1, pelt: 0 },
     night: 1,
-    dayTime: 0.08 * DAY_LENGTH_S,
+    hour: 10.5,
+    points: 0,
+    scores: [],
+    upgrades: [],
     event: null,
-    eventApplied: false,
-    toasts: [],
-    particles: [],
-    camera: { x: 0, y: 0 },
-    aimAngle: 0,
-    saves: loadSaves(),
-    shopItems: [...UPGRADES],
-    upgradesOwned: new Set(),
-    objectives: OBJECTIVES.map((o) => ({ ...o, progress: 0 })),
-    meals: 0,
-    crafted: {},
-    gatheredTotal: {},
-    scoreHistory: [],
-    nightsSurvived: 0,
-    wolvesDriven: 0,
-    wolvesSlain: 0,
-    lastNightPoints: 0,
-    nightPointsStart: 0,
-    wolvesSpawned: false,
-    gameOverReason: '',
-    time: 0,
-    chopCooldown: 0,
-    gatherCooldown: 0,
+    screen: 'title',
+    paused: false,
+    craftOpen: false,
     selectedSlot: 0,
+    toasts: [],
+    CRAFTABLES,
   };
-  return state;
 }
 
-let state = freshState(20261130);
-let shotApplied = null;
+const state = newState();
+const audio = makeAudio();
+const input = makeInput(canvas);
 
-function toast(state, msg, color) {
-  state.toasts.push({ msg, life: 3.2, color: color || '#ffe08a' });
+let shotMode = false;
+if (shot) {
+  shotMode = true;
+  stageShot(state, shot);
+  state.shot = shot;
+}
+
+function toast(msg) {
+  state.toasts.push({ msg, life: 1 });
   if (state.toasts.length > 3) state.toasts.shift();
   if (statusEl) statusEl.textContent = msg;
 }
 
-function setMode(state, mode) {
-  if (mode === 'pause' || mode === 'build') state.prevMode = state.mode === 'pause' || state.mode === 'build' ? state.prevMode : state.mode;
-  state.mode = mode;
+function nearestInteractable() {
+  const h = state.hero;
+  const cands = [];
+  for (const p of state.world.pines.filter((p) => p.layer === 1)) cands.push({ kind: 'pine', x: p.x, y: p.y, d: Math.hypot(p.x - h.x, p.y - h.y), ref: p });
+  for (const r of state.world.rocks) cands.push({ kind: 'rock', x: r.x, y: r.y, d: Math.hypot(r.x - h.x, r.y - h.y), ref: r });
+  for (const b of state.world.bushes) cands.push({ kind: 'bush', x: b.x, y: b.y, d: Math.hypot(b.x - h.x, b.y - h.y), ref: b });
+  for (const w of state.wolves) cands.push({ kind: 'wolf', x: w.x, y: w.y, d: Math.hypot(w.x - h.x, w.y - h.y), ref: w });
+  cands.sort((a, b) => a.d - b.d);
+  return cands[0] && cands[0].d < 110 ? cands[0] : null;
 }
 
-// ---- night lifecycle ----
-
-function startNight(state) {
-  const evId = NIGHT_EVENTS[state.night] || null;
-  state.event = evId;
-  state.eventApplied = false;
-  state.wolves = spawnWolves(state.night, state.world, evId === 'bloodmoon');
-  state.wolvesSpawned = true;
-  state.nightPointsStart = state.player.points;
-  audio.setMusicMode('night');
-  audio.playHowl();
-  if (evId === 'storm') {
-    toast(state, 'STORM FRONT — rain douses the fire, warmth drains fast', '#5dade2');
-  } else if (evId === 'bloodmoon') {
-    toast(state, 'BLOOD MOON — the wolves are bolder tonight', '#c0392b');
-  } else if (evId === 'trader') {
-    state.trader.arrived = true;
-    state.trader.bark = 'Fine pelts, friend. The night comes fast.';
-    state.trader.barkTime = 6;
-    toast(state, 'Old Fen the trader has arrived at camp', '#f39c12');
-  } else if (evId === 'aurora') {
-    toast(state, 'AURORA NIGHT — calm sky, double score tonight', '#58d68d');
-  } else {
-    toast(state, `Night ${state.night} falls — keep the fire fed`, '#ff9a8a');
+function doAction() {
+  const target = nearestInteractable();
+  const h = state.hero;
+  h.swing = 1;
+  if (!target) return;
+  if (target.kind === 'pine') {
+    state.inv.timber += 2;
+    state.points += 6;
+    audio.chop();
+    toast('Chopped pine — +2 timber');
+    state.nightGathered = (state.nightGathered || 0) + 1;
+  } else if (target.kind === 'rock') {
+    state.inv.stone += 2;
+    state.points += 6;
+    audio.chop();
+    toast('Mined stone — +2 stone');
+  } else if (target.kind === 'bush') {
+    state.inv.berries += 3;
+    state.points += 6;
+    audio.gather();
+    toast('Picked berries — +3 berries');
+  } else if (target.kind === 'wolf') {
+    target.ref.hp -= 1;
+    target.ref.mood = 'RETREATING';
+    audio.hurt();
+    if (target.ref.hp <= 0) {
+      state.inv.pelt += 1;
+      state.points += 40;
+      state.nightDriven = (state.nightDriven || 0) + 1;
+      toast(`${target.ref.name} driven off — +1 pelt`);
+      target.ref.hp = 3;
+      target.ref.x = 1150; target.ref.y = 300;
+    } else {
+      toast(`${target.ref.name} recoils from the torch!`);
+    }
   }
 }
 
-function endNight(state) {
-  // Dawn: score the night, record the graph, open results, then the shop.
-  const gained = state.player.points - state.nightPointsStart;
-  const bonus = state.event === 'aurora' ? gained : 0;
-  state.player.points += bonus + SCORE.dawnBonus;
-  state.lastNightPoints = gained + bonus + SCORE.dawnBonus;
-  state.player.points += SCORE.perNightSurvived;
-  state.lastNightPoints += SCORE.perNightSurvived;
-  state.nightsSurvived++;
-  recordNightScore(state, state.lastNightPoints);
-  state.wolves = [];
+function gatherNear() {
+  const h = state.hero;
+  const bush = state.world.bushes.find((b) => Math.hypot(b.x - h.x, b.y - h.y) < 90);
+  if (bush) { state.inv.berries += 2; audio.gather(); toast('Gathered berries — +2'); return; }
+  const mush = state.world.mushrooms.find((m) => Math.hypot(m.x - h.x, m.y - h.y) < 90);
+  if (mush) { state.inv.herbs += 2; audio.gather(); toast('Gathered herbs — +2'); return; }
+  const flint = state.world.flints.find((f) => Math.hypot(f.x - h.x, f.y - h.y) < 90);
+  if (flint) { state.inv.stone += 1; audio.gather(); toast('Gathered flint — +1 stone'); return; }
+  toast('Nothing to gather here — move to a bush');
+}
+
+function feedFire() {
+  if (state.inv.timber >= 1) {
+    state.inv.timber -= 1;
+    state.fire.fuel = Math.min(100, state.fire.fuel + 22);
+    state.fire.strength = Math.min(1.2, state.fire.strength + 0.1);
+    state.hero.warmth = Math.min(100, state.hero.warmth + 6);
+    audio.craft();
+    toast('Fed the campfire — warmth rises');
+  } else {
+    toast('No timber! Chop a pine first');
+  }
+}
+
+function eatFood() {
+  if (state.inv.meat > 0) {
+    state.inv.meat -= 1;
+    state.hero.hunger = Math.min(100, state.hero.hunger + 30);
+    audio.eat();
+    toast('Ate cooked meat — +30 hunger');
+  } else if (state.inv.berries > 0) {
+    state.inv.berries -= 1;
+    state.hero.hunger = Math.min(100, state.hero.hunger + 12);
+    audio.eat();
+    toast('Ate berries — +12 hunger');
+  } else {
+    toast('Nothing to eat — gather berries or cook meat');
+  }
+}
+
+function endNight() {
+  const rec = nightScore({ night: state.night, gathered: state.nightGathered || 0, built: state.nightBuilt || 0, drivenOff: state.nightDriven || 0 });
+  state.scores.push(rec);
+  state.points += rec.total;
+  state.nightGathered = 0; state.nightBuilt = 0; state.nightDriven = 0;
+  if (state.night >= NIGHTS_TOTAL) {
+    state.screen = 'dawn';
+    state.toasts = [];
+    audio.dawn();
+    toast(`The vale is yours — ${NIGHTS_TOTAL} nights survived!`);
+    return;
+  }
+  state.night += 1;
+  state.hour = 6.2;
+  state.screen = 'dawn';
+  state.hero.health = Math.min(100, state.hero.health + 15);
+  audio.dawn();
+}
+
+function nextNight() {
+  state.screen = 'play';
+  state.hour = 10.5;
   state.event = null;
-  state.fire.fuel = Math.max(state.fire.fuel, 20);
-  state.dayTime = 0.01 * DAY_LENGTH_S;
-  audio.setMusicMode('day');
-  audio.playDawn();
-  // Fish traps pay out at dawn.
-  const traps = state.structures.filter((s) => s.id === 'fishtrap').length;
-  if (traps > 0) {
-    state.player.inv.fish += traps;
-    toast(state, `Fish trap caught ${traps} fish`, '#5dade2');
-  }
-  checkObjectives(state, 'survive', null);
-  state.mode = 'results';
-  if (state.night >= TOTAL_NIGHTS) {
-    // Survived all 5 nights: the results screen says so.
-    state.mode = 'results';
-  }
+  state.fire.fuel = 70;
+  state.fire.strength = 1;
+  state.wolves = makeWolfPack();
+  // One of the five events rolls for the new night.
+  const events = [
+    { id: 'storm', name: 'Storm Front', blurb: 'Rain drowns the fire — feed it twice as fast' },
+    { id: 'bloodmoon', name: 'Blood Moon', blurb: 'Wolves bolder tonight, pelts worth double' },
+    { id: 'aurora', name: 'Aurora Night', blurb: 'Green sky, calm pack, gather in the light' },
+    { id: 'howl', name: 'Wolf Howl', blurb: 'The pack calls — one more wolf joins the siege' },
+    { id: 'emberrain', name: 'Ember Rain', blurb: 'Sparks drift from the ridge; the fire burns hotter' },
+  ];
+  state.event = events[Math.floor(Math.random() * events.length)];
+  toast(`${state.event.name} — ${state.event.blurb}`);
 }
 
-function gameOver(state, reason) {
-  state.mode = 'gameover';
-  state.gameOverReason = reason;
-  audio.playHurt();
-}
+function update(dt, t) {
+  const h = state.hero;
+  // Toasts fade.
+  for (const toastItem of state.toasts) toastItem.life -= dt * 0.25;
+  state.toasts = state.toasts.filter((x) => x.life > 0);
+  if (h.swing > 0) h.swing = Math.max(0, h.swing - dt * 2.2);
+  updateFire(state.fire, dt, t);
+  audio.crackle(dt);
 
-// ---- actions ----
-
-function doChop(state) {
-  const p = state.player;
-  if (state.chopCooldown > 0) return;
-  state.chopCooldown = 0.35;
-  p.swing = 0.35;
-  audio.playChop();
-  // Wolves first: a swing at a wolf in range hurts it.
-  let hitWolf = null;
-  let bestD = 70;
-  for (const w of state.wolves) {
-    if (w.dead || w.drivenOff) continue;
-    const d = dist(p.x, p.y, w.x, w.y);
-    if (d < bestD) { bestD = d; hitWolf = w; }
-  }
-  if (hitWolf) {
-    const dmg = p.hasAxe ? PLAYER.axeDamage + (p.axeLevel >= 2 ? 18 : 0) : 12;
-    hitWolf.hp -= dmg;
-    hitWolf.flash = 0.3;
-    audio.playWolfBite();
-    spawnParticles(state, hitWolf.x, hitWolf.y, 'chop', 6);
-    if (hitWolf.hp <= 0) {
-      hitWolf.dead = true;
-      p.pelts++;
-      p.points += SCORE.perWolfSlain;
-      state.wolvesSlain++;
-      toast(state, `${hitWolf.name} slain! +1 pelt, +${SCORE.perWolfSlain} pts`, '#58d68d');
-    } else if (hitWolf.hp < hitWolf.maxHp * 0.4) {
-      hitWolf.mood = 'FLEEING';
-      hitWolf.moodTime = 0;
-      toast(state, `${hitWolf.name} is fleeing!`, '#58d68d');
+  if (state.screen === 'title') {
+    if (input.wasPressed('Enter') || input.mouse.clicked) {
+      audio.ensure();
+      state.screen = 'play';
+      toast('Night 1 — gather before dusk!');
     }
     return;
   }
-  // Then nodes: pines take 3 hits (2 with stone axe, 1 with sharpened axe).
-  const node = nearestNode(state.world, p.x + Math.cos(state.aimAngle) * 40, p.y + Math.sin(state.aimAngle) * 40, 80);
-  if (!node) return;
-  if (node.kind === 'pine') {
-    node.node.hits++;
-    const need = p.axeLevel >= 2 ? 1 : p.hasAxe ? 2 : 3;
-    spawnParticles(state, node.node.x, node.node.y, 'chop', 6);
-    if (node.node.hits >= need) {
-      node.node.hits = 99;
-      p.inv.wood += 3;
-      p.points += SCORE.perGather * 3;
-      state.gatheredTotal.wood = (state.gatheredTotal.wood || 0) + 3;
-      checkObjectives(state, 'gather', 'wood');
-      toast(state, 'Chopped pine: +3 wood', '#ffe08a');
-      audio.playPickup();
-    }
-  } else if (node.kind === 'rock') {
-    node.node.hits++;
-    if (node.node.hits >= 3) {
-      node.node.hits = 99;
-      p.inv.stone += 3;
-      p.points += SCORE.perGather * 3;
-      state.gatheredTotal.stone = (state.gatheredTotal.stone || 0) + 3;
-      toast(state, 'Mined stone: +3 stone', '#ffe08a');
-      audio.playPickup();
-    }
-  }
-}
-
-function doGather(state) {
-  const p = state.player;
-  if (state.gatherCooldown > 0) return;
-  const node = nearestNode(state.world, p.x, p.y, 70);
-  if (!node) {
-    // Near the river: fish with bare hands, slowly.
-    if (p.x < 320) {
-      state.gatherCooldown = 1.2;
-      p.inv.fish++;
-      p.points += SCORE.perGather;
-      toast(state, 'Caught a fish by hand: +1 fish', '#5dade2');
-      audio.playPickup();
-      return;
-    }
-    // Near the fire: feed it instead.
-    if (state.fire.lit && dist(p.x, p.y, state.fire.x, state.fire.y) < 80) {
-      toast(state, feedFire(state), '#f39c12');
-      return;
-    }
-    toast(state, 'Nothing to gather here — find a bush, pine or stone', '#cfe8cf');
+  if (state.screen === 'dawn') {
+    if (input.wasPressed('Enter')) nextNight();
+    if (input.wasPressed('s')) { saveGame(1, state); toast('Saved to slot 1'); }
     return;
   }
-  state.gatherCooldown = 0.5;
-  if (node.kind === 'bush' && node.node.berries > 0) {
-    const take = Math.min(2, node.node.berries);
-    node.node.berries -= take;
-    p.inv.berries += take;
-    p.inv.fiber += 1;
-    state.gatheredTotal.berries = (state.gatheredTotal.berries || 0) + take;
-    p.points += SCORE.perGather * take;
-    toast(state, `Picked berries: +${take} berries, +1 fiber`, '#58d68d');
-    audio.playPickup();
-  } else if (node.kind === 'mushroom' && node.node.count > 0) {
-    node.node.count--;
-    p.inv.mushroom++;
-    p.points += SCORE.perGather;
-    toast(state, 'Picked a mushroom: +1 mushroom', '#e67e22');
-    audio.playPickup();
-  } else if (node.kind === 'herb' && node.node.count > 0) {
-    node.node.count--;
-    p.inv.herbs++;
-    p.points += SCORE.perGather;
-    toast(state, 'Gathered herbs: +1 herbs', '#58d68d');
-    audio.playPickup();
-  } else if (node.kind === 'flint' && node.node.count > 0) {
-    node.node.count--;
-    p.inv.flint++;
-    p.inv.resin += 1;
-    p.points += SCORE.perGather;
-    toast(state, 'Found flint: +1 flint, +1 resin', '#aeb6bf');
-    audio.playPickup();
-  } else {
-    toast(state, 'That one is spent — chop it or find another', '#cfe8cf');
-  }
-}
-
-function spawnParticles(state, x, y, kind, n) {
-  for (let i = 0; i < n; i++) {
-    state.particles.push({
-      kind,
-      x: x + (Math.random() - 0.5) * 30,
-      y: y + (Math.random() - 0.5) * 20,
-      seed: Math.random() * 6,
-      life: 0.8,
-    });
-  }
-  if (state.particles.length > 200) state.particles.splice(0, state.particles.length - 200);
-}
-
-// ---- per-frame update ----
-
-function updatePlay(state, dt) {
-  const p = state.player;
-  const { phase } = clockPhase(state.dayTime);
-  state.dayTime += dt;
-  state.time += dt;
-
-  // Day rolls over: the clock wraps and the phase watcher below ends the night at dawn.
-  if (state.dayTime >= DAY_LENGTH_S) {
-    state.dayTime -= DAY_LENGTH_S;
-  }
-  const newPhase = clockPhase(state.dayTime).phase;
-  if (newPhase === 'night' && !state.wolvesSpawned) startNight(state);
-  if (newPhase === 'dawn' && state.wolvesSpawned) {
-    state.wolvesSpawned = false;
-    endNight(state);
+  if (input.wasPressed('p')) { state.paused = !state.paused; return; }
+  if (state.paused) return;
+  if (input.wasPressed('m')) { toast(audio.toggleMute() ? 'Muted' : 'Sound on'); }
+  if (input.wasPressed('b')) { state.craftOpen = !state.craftOpen; return; }
+  if (state.craftOpen) {
+    if (input.mouse.clicked) {
+      const mx = input.mouse.clickX, my = input.mouse.clickY;
+      CRAFTABLES.forEach((c, i) => {
+        const x = 260 + (i % 2) * 390, y = 116 + Math.floor(i / 2) * 66;
+        if (mx >= x && mx <= x + 370 && my >= y && my <= y + 56) {
+          const made = craft(state.inv, c.id);
+          if (made) {
+            audio.craft();
+            if (c.id === 'palisade') { state.structures.palisade.built = Math.min(5, state.structures.palisade.built + 1); state.nightBuilt = (state.nightBuilt || 0) + 1; }
+            toast(`Crafted ${made.name}`);
+          } else toast(`Need more for ${c.name}`);
+        }
+      });
+    }
     return;
   }
-  if (newPhase === 'day') audio.setMusicMode('day');
-  if (newPhase === 'dusk') audio.setMusicMode('dusk');
+  if (input.wasPressed('q')) eatFood();
+  if (input.wasPressed('f')) feedFire();
+  if (input.wasPressed('e')) gatherNear();
+  if (input.wasPressed('s')) { saveGame(1, state); toast('Saved to slot 1'); }
+  for (let n = 1; n <= 8; n++) if (input.wasPressed(String(n))) state.selectedSlot = n - 1;
 
-  // Movement.
-  const mv = input.moveVector();
-  const speed = PLAYER.speed * (p.swiftBoots ? 1.25 : 1);
-  p.x = clamp(p.x + mv.x * speed * dt, 30, WORLD_W - 30);
-  p.y = clamp(p.y + mv.y * speed * dt, 30, WORLD_H - 30);
-  if (mv.x !== 0 || mv.y !== 0) p.facing = mv.x < 0 ? -1 : 1;
+  // Movement, clamped to the playable valley.
+  const ax = input.axis();
+  const len = Math.hypot(ax.x, ax.y) || 1;
+  h.x = Math.max(40, Math.min(VIEW_W - 40, h.x + (ax.x / len) * h.speed * dt * (ax.x || ax.y ? 1 : 0)));
+  h.y = Math.max(310, Math.min(VIEW_H - 30, h.y + (ax.y / len) * h.speed * dt * (ax.x || ax.y ? 1 : 0)));
+  if (ax.x) h.dir = ax.x > 0 ? 1 : -1;
+  if (input.mouse.clicked) { audio.ensure(); doAction(); }
 
-  // Aim follows the mouse (world space).
-  const wx = input.mouseX + state.camera.x;
-  const wy = input.mouseY + state.camera.y;
-  state.aimAngle = Math.atan2(wy - p.y, wx - p.x);
-
-  // Camera follows Arka, clamped to the world.
-  state.camera.x = clamp(p.x - VIEW_W / 2, 0, WORLD_W - VIEW_W);
-  state.camera.y = clamp(p.y - VIEW_H / 2, 0, WORLD_H - VIEW_H);
-
-  // Survival drains: hunger always, warmth at night (faster in a storm, slower in a cloak).
-  const night = isNight(newPhase);
-  p.hunger -= (night ? PLAYER.hungerDrainNight : PLAYER.hungerDrainPerSec) * dt;
-  if (night) {
-    let drain = PLAYER.warmthDrainNight;
-    if (state.event === 'storm') drain = PLAYER.warmthDrainStorm;
-    if (p.warmCloak) drain *= 0.5;
-    if (state.fire.lit && dist(p.x, p.y, state.fire.x, state.fire.y) < state.fire.radius * 0.8) {
-      p.warmth = Math.min(100, p.warmth + 6 * dt);
-    } else {
-      p.warmth -= drain * dt;
-    }
-  } else {
-    p.warmth = Math.min(100, p.warmth + 2 * dt);
-  }
-  if (p.hunger <= 0) {
-    p.hunger = 0;
-    p.health -= 2 * dt;
-    if (Math.floor(state.time * 2) !== Math.floor((state.time - dt) * 2)) toast(state, 'Starving! Eat something (Q)', '#e74c3c');
-  }
-  if (p.warmth <= 0) {
-    p.warmth = 0;
-    p.health -= 3 * dt;
-  }
-  if (p.hunger > 40 && p.warmth > 40 && p.health < 100) p.health += PLAYER.healthRegenPerSec * dt;
-  if (p.health <= 0) {
-    p.health = 0;
-    gameOver(state, p.hunger <= 0 ? 'hunger' : 'cold');
-    return;
+  // The scout gathers on her own beat.
+  state.scout.bowDrawn = 0.5 + Math.sin(t * 1.4) * 0.2;
+  if (Math.random() < dt * 0.08) {
+    state.inv.timber += 1;
+    toast('Kestrel brought timber — +1');
   }
 
-  // Fire burns down; an unfed fire dies and the night gets darker.
-  if (state.fire.lit) {
-    state.fire.fuel -= (state.fire.burnRate || 1) * dt * 1.1;
-    if (state.event === 'storm') state.fire.fuel -= dt * 2;
-    if (state.fire.fuel <= 0) {
-      state.fire.fuel = 0;
-      state.fire.lit = false;
-      toast(state, 'The fire went out! Build a new one (F)', '#e74c3c');
-      audio.stopCrackle();
-    } else {
-      audio.startCrackle();
-    }
-  }
-
-  // Wolves hunt at night; by day they are gone.
-  if (night) {
+  // Wolves pace the fire; hunger and warmth drain; the clock turns.
+  for (const w of state.wolves) updateWolf(w, state.fire, dt, t);
+  const ph = phaseFor(state.hour);
+  state.hour += dt * 0.12;
+  if (ph.sky === 'night') {
+    h.hunger = Math.max(0, h.hunger - dt * 0.9);
+    h.warmth = Math.max(0, h.warmth - dt * (state.fire.fuel > 20 ? 0.4 : 1.4));
+    state.fire.fuel = Math.max(0, state.fire.fuel - dt * 1.1);
+    if (state.fire.fuel <= 0) state.fire.strength = Math.max(0.3, state.fire.strength - dt * 0.2);
+    // A wolf that reaches the fire bites.
     for (const w of state.wolves) {
-      const ev = updateWolf(w, dt, p, state.fire);
-      if (ev === 'bite') {
-        p.health -= w.damage;
-        p.hurtFlash = 0.4;
-        audio.playWolfBite();
-        toast(state, `${w.name} bit Arka! -${w.damage} HP`, '#ff5a4a');
-      } else if (ev === 'howl') {
-        audio.playHowl();
-        toast(state, `${w.name} HOWLS — the pack circles closer`, '#f39c12');
-        for (const other of state.wolves) {
-          if (other !== w && other.mood === 'PROWLING') { other.mood = 'CIRCLING'; other.moodTime = 0; }
-        }
-      }
-      // Spike walls hurt wolves that touch them.
-      for (const s of state.structures) {
-        if (s.id === 'spikewall' && dist(w.x, w.y, s.x, s.y) < 50) {
-          w.hp -= 20 * dt;
-          w.flash = 0.2;
-          if (w.hp <= 0 && !w.dead) {
-            w.dead = true;
-            p.pelts++;
-            p.points += SCORE.perWolfSlain;
-            state.wolvesSlain++;
-            toast(state, `${w.name} fell on the spikes! +1 pelt`, '#58d68d');
-          }
-        }
-      }
-      if (w.drivenOff && !w.counted) {
-        w.counted = true;
-        p.points += SCORE.perWolfDrivenOff;
-        state.wolvesDriven++;
-        toast(state, `${w.name} driven off! +${SCORE.perWolfDrivenOff} pts`, '#58d68d');
+      if (w.dist < 90 && w.mood === 'LUNGING') {
+        h.health = Math.max(0, h.health - 8);
+        h.hurt = 1;
+        w.mood = 'RETREATING';
+        audio.hurt();
+        toast(`${w.name} bit Arka! — drive the pack back`);
       }
     }
-    state.wolves = state.wolves.filter((w) => !w.dead || w.hp > -999);
-  }
-
-  updateRabbit(state.rabbit, dt, state.world);
-  if (state.trader.barkTime > 0) state.trader.barkTime -= dt;
-
-  // Ambient particles by phase and event.
-  if (state.event === 'storm' && Math.random() < 0.5) {
-    state.particles.push({ kind: 'rain', x: state.camera.x + Math.random() * VIEW_W, y: state.camera.y - 10, seed: Math.random() * 6, life: 1 });
-  }
-  if (state.event === 'aurora' && Math.random() < 0.3) {
-    state.particles.push({ kind: 'firefly', x: state.camera.x + Math.random() * VIEW_W, y: state.camera.y + Math.random() * VIEW_H, seed: Math.random() * 6, life: 1 });
-  }
-  if (phase === 'day' && Math.random() < 0.1) {
-    state.particles.push({ kind: 'leaf', x: state.camera.x + Math.random() * VIEW_W, y: state.camera.y + Math.random() * VIEW_H, seed: Math.random() * 6, life: 1 });
-  }
-  for (const pt of state.particles) {
-    if (pt.kind === 'rain') pt.y += 500 * dt;
-    if (pt.kind === 'leaf') { pt.x += 20 * dt; pt.y += 30 * dt; }
-    if (pt.kind === 'chop' || pt.kind === 'ember') pt.life -= dt;
-  }
-  state.particles = state.particles.filter((pt) => pt.life > 0 && pt.y < state.camera.y + VIEW_H + 20);
-
-  // Cooldowns and toasts.
-  state.chopCooldown = Math.max(0, state.chopCooldown - dt);
-  state.gatherCooldown = Math.max(0, state.gatherCooldown - dt);
-  p.swing = Math.max(0, p.swing - dt);
-  p.hurtFlash = Math.max(0, p.hurtFlash - dt);
-  for (const t of state.toasts) t.life -= dt;
-  state.toasts = state.toasts.filter((t) => t.life > 0);
-
-  // Input: click = chop/fight, E = gather, Q = eat, F = campfire, B = build.
-  if (input.clicked || input.mouseDown) doChop(state);
-  if (input.wasPressed('e')) doGather(state);
-  if (input.wasPressed('q')) toast(state, eatFood(state), '#58d68d');
-  if (input.wasPressed('f')) {
-    if (!state.fire.lit) {
-      const msg = craft(state, 'campfire');
-      toast(state, msg || 'Need 5 wood + 3 stone for a campfire', msg ? '#58d68d' : '#e74c3c');
-      if (msg) audio.playBuild();
-    } else {
-      toast(state, feedFire(state), '#f39c12');
+    if (h.health <= 0) {
+      state.screen = 'title';
+      toast('Arka fell — the vale keeps its wolves. Press Enter to try again.');
+      Object.assign(state, newState());
+      state.screen = 'title';
     }
+  } else {
+    h.hunger = Math.max(0, h.hunger - dt * 0.35);
   }
-  if (input.wasPressed('b')) setMode(state, 'build');
-  if (input.wasPressed('p') || input.wasPressed('escape')) setMode(state, 'pause');
-  if (input.wasPressed('m')) { audio.setMuted(!audio.isMuted()); toast(state, audio.isMuted() ? 'Muted' : 'Sound on', '#cfe8cf'); }
-  for (let i = 1; i <= 8; i++) {
-    if (input.wasPressed(String(i))) {
-      const slots = ['wood', 'stone', 'berries', 'mushroom', 'fiber', 'flint', 'fish', 'herbs'];
-      p.selected = slots[i - 1];
-      state.selectedSlot = i - 1;
-    }
-  }
+  if (h.hurt > 0) h.hurt = Math.max(0, h.hurt - dt);
+  // Dawn breaks: the night ends (hour runs past midnight to 29 = 05:00).
+  if (state.hour >= 29) { state.hour = 6.2; endNight(); }
+  // The pup stays at Arka's heel.
+  state.pup.x += ((h.x + 40 * h.dir) - state.pup.x) * dt * 2;
+  state.pup.y += ((h.y + 34) - state.pup.y) * dt * 2;
+  state.pup.wag = t;
 }
-
-// ---- mode key handling ----
-
-function handleModeKeys() {
-  const m = state.mode;
-  if (m === 'title') {
-    if (input.wasPressed('enter') || input.wasPressed(' ')) {
-      audio.unlockAudio();
-      audio.startMusic('day');
-      state = freshState(20261130 + Math.floor(Math.random() * 1000));
-      state.mode = 'play';
-      toast(state, 'Day 1 — gather wood before dusk. Chop pines, pick berries.', '#ffe08a');
-    }
-    if (input.clicked) {
-      // Save slots: click a slot box to continue, or an empty one to start.
-      for (let i = 0; i < 3; i++) {
-        const x = 300 + i * 230, y = 444;
-        if (input.mouseX >= x && input.mouseX <= x + 210 && input.mouseY >= y && input.mouseY <= y + 64) {
-          const snap = state.saves[i];
-          audio.unlockAudio();
-          audio.startMusic('day');
-          state = freshState(20261130 + i);
-          if (snap && restoreSnapshot(state, snap)) {
-            state.mode = 'play';
-            toast(state, `Loaded Slot ${i + 1} — Night ${state.night}`, '#58d68d');
-          } else {
-            state.mode = 'play';
-            toast(state, 'Day 1 — gather wood before dusk.', '#ffe08a');
-          }
-        }
-      }
-    }
-    return;
-  }
-  if (m === 'pause') {
-    if (input.wasPressed('p') || input.wasPressed('escape')) setMode(state, 'play');
-    if (input.wasPressed('s')) {
-      saveSlot(0, snapshotState(state));
-      state.saves = loadSaves();
-      toast(state, 'Saved to Slot 1', '#58d68d');
-    }
-    if (input.wasPressed('m')) audio.setMuted(!audio.isMuted());
-    return;
-  }
-  if (m === 'build') {
-    if (input.wasPressed('b') || input.wasPressed('escape')) setMode(state, state.prevMode === 'build' ? 'play' : state.prevMode);
-    for (let i = 1; i <= 12; i++) {
-      if (input.wasPressed(String(i))) {
-        const r = RECIPES[i - 1];
-        if (r) {
-          const msg = craft(state, r.id);
-          toast(state, msg || `Need ${Object.entries(r.cost).map(([k, v]) => `${v} ${k}`).join(', ')} for ${r.name}`, msg ? '#58d68d' : '#e74c3c');
-          if (msg) audio.playBuild();
-        }
-      }
-    }
-    if (input.clicked) {
-      RECIPES.forEach((r, i) => {
-        const col = i % 3, row = Math.floor(i / 3);
-        const x = 210 + col * 300, y = 150 + row * 108;
-        if (input.mouseX >= x && input.mouseX <= x + 280 && input.mouseY >= y && input.mouseY <= y + 92) {
-          const msg = craft(state, r.id);
-          toast(state, msg || `Need ${Object.entries(r.cost).map(([k, v]) => `${v} ${k}`).join(', ')} for ${r.name}`, msg ? '#58d68d' : '#e74c3c');
-          if (msg) audio.playBuild();
-        }
-      });
-    }
-    return;
-  }
-  if (m === 'shop') {
-    if (input.wasPressed('enter')) {
-      state.night++;
-      state.dayTime = 0.08 * DAY_LENGTH_S;
-      state.wolvesSpawned = false;
-      state.mode = 'play';
-      toast(state, `Night ${state.night} approaches — gather before dusk`, '#ffe08a');
-    }
-    if (input.wasPressed('escape')) {
-      state.night++;
-      state.dayTime = 0.08 * DAY_LENGTH_S;
-      state.wolvesSpawned = false;
-      state.mode = 'play';
-    }
-    for (let i = 1; i <= 6; i++) {
-      if (input.wasPressed(String(i))) {
-        const up = state.shopItems[i - 1];
-        if (up) {
-          const msg = buyUpgrade(state, up.id);
-          toast(state, msg || `Need ${up.cost} pts or pelts for ${up.name}`, msg ? '#58d68d' : '#e74c3c');
-          if (msg) audio.playCoin();
-        }
-      }
-    }
-    if (input.clicked) {
-      state.shopItems.forEach((up, i) => {
-        const col = i % 3, row = Math.floor(i / 3);
-        const x = 210 + col * 300, y = 176 + row * 150;
-        if (input.mouseX >= x && input.mouseX <= x + 280 && input.mouseY >= y && input.mouseY <= y + 130) {
-          const msg = buyUpgrade(state, up.id);
-          toast(state, msg || `Need ${up.cost} pts or pelts for ${up.name}`, msg ? '#58d68d' : '#e74c3c');
-          if (msg) audio.playCoin();
-        }
-      });
-    }
-    return;
-  }
-  if (m === 'results') {
-    if (input.wasPressed('enter')) {
-      if (state.night > TOTAL_NIGHTS) {
-        state = freshState(20261130 + Math.floor(Math.random() * 1000));
-        state.mode = 'title';
-        state.saves = loadSaves();
-      } else {
-        state.mode = 'shop';
-      }
-    }
-    if (input.wasPressed('s')) {
-      saveSlot(0, snapshotState(state));
-      state.saves = loadSaves();
-      toast(state, 'Saved to Slot 1', '#58d68d');
-    }
-    if (input.wasPressed('escape')) {
-      state.mode = 'title';
-      state.saves = loadSaves();
-    }
-    return;
-  }
-  if (m === 'gameover') {
-    if (input.wasPressed('enter') || input.wasPressed(' ')) {
-      state = freshState(20261130 + Math.floor(Math.random() * 1000));
-      state.mode = 'play';
-      toast(state, 'Day 1 — gather wood before dusk.', '#ffe08a');
-    }
-    if (input.wasPressed('escape')) {
-      state.mode = 'title';
-      state.saves = loadSaves();
-    }
-  }
-}
-
-// ---- main loop ----
 
 let last = performance.now();
+let elapsed = 0;
 function frame(now) {
   const dt = Math.min(0.05, (now - last) / 1000);
   last = now;
-  const modeBefore = state.mode;
-  handleModeKeys();
-  // A key that changes mode must not be read again by the new mode in the
-  // same frame (B closing the build menu would otherwise reopen it at once).
-  if (state.mode !== modeBefore) {
-    input.endFrame();
-    render(ctx, state, state.time);
-    requestAnimationFrame(frame);
-    return;
+  elapsed += dt;
+  if (!shotMode) update(dt, elapsed);
+  else {
+    // Shot mode: the scene lives (fire, wolves, smoke) but no rules run.
+    // Wolves only pace in the siege/night shots; in gather/dawn they hold
+    // their staged treeline positions so their labels stay readable.
+    updateFire(state.fire, dt, elapsed);
+    if (state.shot === 'siege' || state.shot === 'night') {
+      for (const w of state.wolves) updateWolf(w, state.fire, dt, elapsed);
+    }
+    state.hero.swing = Math.max(0, state.hero.swing - dt * 0.2);
   }
-  if (state.mode === 'play') updatePlay(state, dt);
-  // In build/pause/shop/results the world holds still behind the panel.
-  render(ctx, state, state.time);
+  ctx.clearRect(0, 0, VIEW_W, VIEW_H);
+  drawScene(ctx, state, elapsed);
   input.endFrame();
   requestAnimationFrame(frame);
 }
-
-// ?shot= staging: fixed seed + fixed scene, rendered once and held still.
-const params = new URLSearchParams(window.location.search);
-const shot = params.get('shot');
-if (shot) {
-  state = freshState(20261130);
-  shotApplied = applyShot(state, shot);
-  state.camera.x = clamp(state.player.x - VIEW_W / 2, 0, WORLD_W - VIEW_W);
-  state.camera.y = clamp(state.player.y - VIEW_H / 2, 0, WORLD_H - VIEW_H);
-  // Render a few frames so particles and the fire settle, then freeze the clock.
-  let frames = 0;
-  const shotLoop = () => {
-    state.time += 0.05;
-    render(ctx, state, state.time);
-    frames++;
-    if (frames < 12) requestAnimationFrame(shotLoop);
-  };
-  requestAnimationFrame(shotLoop);
-  window.__emberfallShot = shotApplied;
-} else {
-  requestAnimationFrame(frame);
-}
-
-// Expose a tiny debug handle for the playtest harness (read-only state summary).
-window.__emberfall = {
-  getState: () => ({
-    mode: state.mode,
-    night: state.night,
-    health: Math.round(state.player.health),
-    hunger: Math.round(state.player.hunger),
-    warmth: Math.round(state.player.warmth),
-    points: state.player.points,
-    wolves: state.wolves.length,
-    inv: { ...state.player.inv },
-    fireLit: state.fire.lit,
-    structures: state.structures.map((s) => s.id),
-    px: Math.round(state.player.x),
-    py: Math.round(state.player.y),
-    camX: Math.round(state.camera.x),
-    camY: Math.round(state.camera.y),
-    nearestPine: (() => {
-      const p = state.player;
-      let best = null, bestD = 1e9;
-      for (const pine of state.world.pines) {
-        if (pine.hits >= 3) continue;
-        const d = Math.hypot(pine.x - p.x, pine.y - p.y);
-        if (d < bestD) { bestD = d; best = pine; }
-      }
-      return best ? { x: Math.round(best.x), y: Math.round(best.y), hits: best.hits, d: Math.round(bestD) } : null;
-    })(),
-  }),
-  startGame: () => {
-    state = freshState(20261130);
-    state.mode = 'play';
-  },
-  // Test hook: jump the clock to a phase (0..1 of the day) so the night loop
-  // can be exercised without waiting out a whole day.
-  skipTo: (frac) => {
-    state.dayTime = frac * DAY_LENGTH_S;
-    if (frac < 0.7) state.wolvesSpawned = false;
-    return { phase: clockPhase(state.dayTime).phase, dayTime: state.dayTime };
-  },
-};
+requestAnimationFrame(frame);
