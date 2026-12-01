@@ -1,149 +1,369 @@
-// Emberfall Vale — deterministic ?shot= staging for screenshots.
-// Each shot value fixes the seed, clock, inventory, structures, wolves and event
-// so a screenshot is a stable render of the game's own code, every time.
+// Emberfall Vale — deterministic staged shots for screenshots.
+// applyShot(state, shot) sets the whole scene from prose facts only:
+// night (cover), day, dusk, dawn. Returns the shot name.
 
-import { UPGRADES } from './config.js';
-import { spawnWolves } from './entities.js';
+import { UPGRADES, DAY_LENGTH_S, WORLD_W, WORLD_H } from './config.js';
+import { createBear, spawnWolves } from './entities.js';
 import { placeStructure } from './crafting.js';
+import { clamp } from './world.js';
 
-// Shot names the capture script uses: night (cover), day, dusk, dawn.
-export const SHOT_NAMES = ['night', 'day', 'dusk', 'dawn'];
+export const SHOTS = ['night', 'day', 'dusk', 'dawn'];
 
-export function applyShot(state, shot) {
-  const name = (shot || 'night').toLowerCase();
-  const p = state.player;
+const VIEW_W = 1280;
+const VIEW_H = 720;
+
+function setInventory(state, items) {
+  const ids = ['wood', 'stone', 'berries', 'mushroom', 'fiber', 'flint', 'fish', 'herbs', 'resin', 'bone'];
+  for (const id of ids) state.player.inventory[id] = items[id] || 0;
+}
+
+function setVitals(state, health, hunger, warmth) {
+  state.player.health = health;
+  state.player.hunger = hunger;
+  state.player.warmth = warmth;
+}
+
+function setGear(state, points, pelts, torch, axeLevel) {
+  state.player.points = points;
+  state.player.pelts = pelts;
+  state.player.torch = !!torch;
+  state.player.axe = axeLevel > 0;
+  state.player.axeLevel = axeLevel;
+}
+
+function setObjectives(state, prog) {
+  if (Array.isArray(state.objectives)) {
+    for (const o of state.objectives) {
+      if (prog[o.id] != null) o.progress = prog[o.id];
+    }
+  } else if (state.objectives) {
+    for (const id of Object.keys(prog)) {
+      if (state.objectives[id]) state.objectives[id].progress = prog[id];
+    }
+  }
+}
+
+function setRabbit(state, x, y) {
+  const r = state.rabbit;
+  r.x = x;
+  r.y = y;
+  r.targetX = x;
+  r.targetY = y;
+  r.tx = x;
+  r.ty = y;
+  r.hopTimer = 0;
+  r.dir = 1;
+}
+
+function setTrader(state, arrived, bark, barkTime) {
+  const t = state.trader;
+  t.arrived = !!arrived;
+  if (bark != null) t.bark = bark;
+  t.barkTime = barkTime || 0;
+}
+
+function followCamera(state) {
+  state.camera.x = clamp(state.player.x - VIEW_W / 2, 0, WORLD_W - VIEW_W);
+  state.camera.y = clamp(state.player.y - VIEW_H / 2, 0, WORLD_H - VIEW_H);
+}
+
+// Deterministic particles: a golden-angle spiral around (cx, cy).
+function makeParticles(kind, cx, cy, n) {
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    const a = i * 2.39996;
+    const r = 40 + (i % 7) * 55;
+    out.push({
+      x: cx + Math.cos(a) * r,
+      y: cy + Math.sin(a) * r * 0.7,
+      kind,
+      type: kind,
+      life: 5,
+      maxLife: 5,
+      vx: 0,
+      vy: 0,
+      size: 2 + (i % 3),
+    });
+  }
+  return out;
+}
+
+function toast(text, color) {
+  return { text, color, life: 5, maxLife: 5 };
+}
+
+function common(state) {
   state.mode = 'play';
-  state.shopItems = [...UPGRADES];
+  state.previousMode = 'title';
+  state.shopItems = UPGRADES.map((u) => ({ ...u }));
+  state.upgradesOwned = new Set();
   state.toasts = [];
   state.particles = [];
-
-  if (name === 'night') {
-    // COVER: live night combat at the campfire. Arka mid-swing at Greymaw lunging,
-    // Ash and Bramble circling with red eyes, fire bright against the dark.
-    state.night = 2;
-    state.dayTime = 0.82 * 150; // deep night
-    state.event = 'bloodmoon';
-    p.health = 82; p.hunger = 64; p.warmth = 71;
-    p.inv = { wood: 14, stone: 9, berries: 6, mushroom: 3, fiber: 5, flint: 2, fish: 2, herbs: 3, resin: 2, bone: 4 };
-    p.hasTorch = true; p.hasAxe = true; p.axeLevel = 1;
-    p.points = 640; p.pelts = 1;
-    p.x = state.world.camp.x + 40; p.y = state.world.camp.y + 30;
-    state.aimAngle = Math.PI * 1.15;
-    p.swing = 0.2;
-    placeStructure(state, 'campfire');
-    state.fire.fuel = 78;
-    placeStructure(state, 'leanto');
-    placeStructure(state, 'spikewall');
-    placeStructure(state, 'palisade');
-    state.wolves = spawnWolves(2, state.world, true);
-    const [g, a, b] = state.wolves;
-    g.x = p.x + 95; g.y = p.y - 30; g.mood = 'LUNGING'; g.moodTime = 0.2;
-    g.lungeVx = -180; g.lungeVy = 60;
-    a.x = p.x - 190; a.y = p.y - 120; a.mood = 'CIRCLING'; a.angle = 2.4;
-    b.x = p.x + 210; b.y = p.y + 130; b.mood = 'CIRCLING'; b.angle = -0.7;
-    state.trader.arrived = false;
-    state.rabbit.x = state.world.camp.x - 220; state.rabbit.y = state.world.camp.y - 180;
-    state.objectives.forEach((o) => { o.progress = o.id === 'survive' ? 0 : o.target; });
-    state.toasts.push({ msg: 'GREYMAW IS LUNGING — dodge now!', life: 99, color: '#ff5a4a' });
-    state.toasts.push({ msg: 'Wolf driven off! +120 pts', life: 99, color: '#58d68d' });
-    seedParticles(state, 'firefly');
-    return 'night';
-  }
-
-  if (name === 'day') {
-    // Day gather: Arka chopping a pine, berries and stone nearby, Pip the rabbit.
-    state.night = 1;
-    state.dayTime = 0.28 * 150; // bright morning
-    state.event = null;
-    p.health = 96; p.hunger = 88; p.warmth = 100;
-    p.inv = { wood: 5, stone: 2, berries: 3, mushroom: 1, fiber: 2, flint: 1, fish: 0, herbs: 1, resin: 0, bone: 0 };
-    p.hasAxe = true; p.axeLevel = 1; p.hasTorch = false;
-    p.points = 120; p.pelts = 0;
-    const pine = state.world.pines[2] || state.world.pines[0];
-    p.x = pine.x - 60; p.y = pine.y + 10;
-    state.aimAngle = 0;
-    p.swing = 0.18;
-    pine.hits = 2;
-    state.fire.lit = false;
-    state.wolves = [];
-    state.trader.arrived = false;
-    state.rabbit.x = p.x + 150; state.rabbit.y = p.y - 90;
-    state.objectives.forEach((o) => { o.progress = o.id === 'wood' ? 5 : 0; });
-    state.toasts.push({ msg: 'Chopped pine: +3 wood', life: 99, color: '#ffe08a' });
-    state.toasts.push({ msg: 'Picked berries: +2 berries', life: 99, color: '#58d68d' });
-    seedParticles(state, 'leaf');
-    return 'day';
-  }
-
-  if (name === 'dusk') {
-    // Dusk build: campfire lit, lean-to and spike wall up, Old Fen arriving, amber light.
-    state.night = 1;
-    state.dayTime = 0.62 * 150; // amber dusk
-    state.event = 'trader';
-    p.health = 90; p.hunger = 72; p.warmth = 84;
-    p.inv = { wood: 6, stone: 4, berries: 5, mushroom: 2, fiber: 6, flint: 2, fish: 1, herbs: 2, resin: 1, bone: 1 };
-    p.hasTorch = true; p.hasAxe = true; p.axeLevel = 1;
-    p.points = 310; p.pelts = 0;
-    p.x = state.world.camp.x + 130; p.y = state.world.camp.y + 80;
-    state.aimAngle = Math.PI * 0.75;
-    placeStructure(state, 'campfire');
-    state.fire.fuel = 92;
-    placeStructure(state, 'leanto');
-    placeStructure(state, 'spikewall');
-    state.wolves = [];
-    state.trader.arrived = true;
-    state.trader.bark = 'Fine pelts, friend. The night comes fast.';
-    state.trader.barkTime = 99;
-    state.rabbit.x = state.world.camp.x - 180; state.rabbit.y = state.world.camp.y + 150;
-    state.objectives.forEach((o) => { o.progress = o.id === 'survive' ? 0 : o.target; });
-    state.toasts.push({ msg: 'Built Lean-to! Shelter keeps you warm', life: 99, color: '#58d68d' });
-    state.toasts.push({ msg: 'Old Fen arrived with rare goods', life: 99, color: '#f39c12' });
-    seedParticles(state, 'ember');
-    return 'dusk';
-  }
-
-  // dawn: results screen after surviving night 1 — camp complete, score graph, gold light.
-  // The results panel is drawn over the dawn world, so the camp shows behind it.
-  state.night = 2;
-  state.dayTime = 0.02 * 150; // gold dawn
+  state.bears = [];
+  state.wolves = [];
+  state.structures = [];
+  state.crafted = {};
+  state.gatheredTotal = {};
+  state.scoreHistory = [];
+  state.wolvesDriven = 0;
+  state.wolvesSlain = 0;
+  state.nightsSurvived = 0;
+  state.lastNightPoints = 0;
+  state.nightPointsStart = 0;
+  state.meals = 0;
+  state.gameOverReason = null;
   state.event = null;
-  p.health = 74; p.hunger = 58; p.warmth = 66;
-  p.inv = { wood: 11, stone: 7, berries: 4, mushroom: 2, fiber: 4, flint: 2, fish: 3, herbs: 2, resin: 2, bone: 3 };
-  p.hasTorch = true; p.hasAxe = true; p.axeLevel = 1;
-  p.points = 780; p.pelts = 2;
-  p.x = state.world.camp.x + 40; p.y = state.world.camp.y + 30;
+  state.eventApplied = false;
+  state.wolvesSpawned = false;
+  state.chopCooldown = 0;
+  state.gatherCooldown = 0;
+  state.selectedSlot = 0;
+  state.player.swing = 0;
+  state.player.swingTarget = null;
+  state.player.hurtFlash = 0;
+  state.player.vx = 0;
+  state.player.vy = 0;
+}
+
+function stageNight(state) {
+  const camp = state.world.camp;
+  state.night = 2;
+  state.dayTime = 0.82 * DAY_LENGTH_S;
+  state.event = 'bloodmoon';
+  state.eventApplied = true;
+  state.time = state.dayTime;
+
+  setVitals(state, 82, 64, 71);
+  setInventory(state, { wood: 14, stone: 9, berries: 6, mushroom: 3, fiber: 5, flint: 2, fish: 2, herbs: 3, resin: 2, bone: 4 });
+  setGear(state, 640, 1, true, 1);
+  state.player.x = camp.x + 40;
+  state.player.y = camp.y + 30;
+  state.aimAngle = Math.PI * 1.15;
+  state.player.swing = 0.2;
+  state.player.facing = 1;
+
+  // Points are set before placing: each structure adds its 60-pt bonus.
+  placeStructure(state, 'campfire');
+  state.fire.fuel = 78;
+  state.fire.lit = true;
+  placeStructure(state, 'leanto');
+  placeStructure(state, 'spikewall');
+  placeStructure(state, 'palisade');
+
+  // The pack, three strong, all on screen around the player.
+  const wolves = spawnWolves(2, state.world, true);
+  state.wolves = wolves;
+  state.wolvesSpawned = true;
+  const px = state.player.x;
+  const py = state.player.y;
+  const aimX = Math.cos(state.aimAngle);
+  const aimY = Math.sin(state.aimAngle);
+
+  // Greymaw, the hero beast: LUNGING at the player down the aim line,
+  // huge, mid-lunge, teeth first.
+  const grey = wolves[0];
+  const gd = 85;
+  grey.x = px + aimX * gd;
+  grey.y = py + aimY * gd;
+  grey.mood = 'LUNGING';
+  grey.moodTime = 0.2;
+  grey.drawScale = 2.8;
+  const lv = grey.speed * 2.4;
+  grey.lungeVx = -aimX * lv;
+  grey.lungeVy = -aimY * lv;
+  grey.circleAngle = Math.atan2(grey.y - py, grey.x - px);
+  grey.circleDir = 1;
+
+  // Ash circling up-right of the player.
+  const ash = wolves[1];
+  const aa = -0.5;
+  const ad = 170;
+  ash.x = px + Math.cos(aa) * ad;
+  ash.y = py + Math.sin(aa) * ad;
+  ash.mood = 'CIRCLING';
+  ash.moodTime = 3;
+  ash.circleAngle = aa;
+  ash.circleDir = 1;
+  ash.drawScale = 1.8;
+
+  // Bramble circling up-left of the player.
+  const bram = wolves[2];
+  const ba = 3.5;
+  const bd = 200;
+  bram.x = px + Math.cos(ba) * bd;
+  bram.y = py + Math.sin(ba) * bd;
+  bram.mood = 'CIRCLING';
+  bram.moodTime = 3.5;
+  bram.circleAngle = ba;
+  bram.circleDir = -1;
+  bram.drawScale = 2.0;
+
+  setTrader(state, false, null, 0);
+  setRabbit(state, camp.x - 220, camp.y - 180);
+  setObjectives(state, { wood: 8, fire: 1, shelter: 1, survive: 0 });
+  state.toasts = [
+    toast('GREYMAW IS LUNGING — dodge now!', '#ff5a4a'),
+    toast('Wolf driven off! +120 pts', '#7ddb7d'),
+  ];
+  state.particles = makeParticles('firefly', camp.x, camp.y, 26);
+  followCamera(state);
+}
+
+function stageDay(state) {
+  const camp = state.world.camp;
+  state.night = 1;
+  state.dayTime = 0.28 * DAY_LENGTH_S;
+  state.event = null;
+  state.eventApplied = false;
+  state.time = state.dayTime;
+
+  setVitals(state, 96, 88, 100);
+  setInventory(state, { wood: 5, stone: 2, berries: 3, mushroom: 1, fiber: 2, flint: 1, fish: 0, herbs: 1, resin: 0, bone: 0 });
+  setGear(state, 120, 0, false, 1);
+  const pine = state.world.pines[2];
+  state.player.x = pine.x - 60;
+  state.player.y = pine.y + 10;
+  state.aimAngle = 0;
+  state.player.swing = 0.18;
+  state.player.facing = 1;
+  pine.hits = 2;
+
+  state.fire.lit = false;
+  state.fire.fuel = 0;
+  state.fire.x = camp.x;
+  state.fire.y = camp.y;
+
+  state.wolves = [];
+  state.wolvesSpawned = false;
+
+  // Bruna, alone at the treeline down-left of Arka, watching. One bear,
+  // no wolves: the day belongs to her.
+  const bear = createBear(state.world, {
+    x: state.player.x - 395,
+    y: state.player.y + 30,
+  });
+  state.bears = [bear];
+
+  setTrader(state, false, null, 0);
+  setRabbit(state, state.player.x + 150, state.player.y - 90);
+  setObjectives(state, { wood: 5, fire: 0, shelter: 0, survive: 0 });
+  state.toasts = [
+    toast('Chopped pine: +3 wood', '#ffe9a8'),
+    toast('Picked berries: +2 berries', '#7ddb7d'),
+  ];
+  state.particles = makeParticles('leaf', state.player.x, state.player.y, 18);
+  followCamera(state);
+}
+
+function stageDusk(state) {
+  const camp = state.world.camp;
+  state.night = 1;
+  state.dayTime = 0.62 * DAY_LENGTH_S;
+  state.event = 'trader';
+  state.eventApplied = true;
+  state.time = state.dayTime;
+
+  setVitals(state, 90, 72, 84);
+  setInventory(state, { wood: 6, stone: 4, berries: 5, mushroom: 2, fiber: 6, flint: 2, fish: 1, herbs: 2, resin: 1, bone: 1 });
+  setGear(state, 310, 0, true, 1);
+  state.player.x = camp.x + 130;
+  state.player.y = camp.y + 80;
+  state.aimAngle = Math.PI * 0.75;
+  state.player.swing = 0;
+  state.player.facing = 1;
+
+  placeStructure(state, 'campfire');
+  state.fire.fuel = 92;
+  state.fire.lit = true;
+  placeStructure(state, 'leanto');
+  placeStructure(state, 'spikewall');
+
+  // The whole pack circling the camp close, each at its own angle.
+  const wolves = spawnWolves(2, state.world, true);
+  state.wolves = wolves;
+  state.wolvesSpawned = true;
+  const px = state.player.x;
+  const py = state.player.y;
+  const spots = [
+    { angle: -0.6, dist: 210, scale: 2.4, dir: 1, time: 3 },
+    { angle: 2.9, dist: 240, scale: 2.2, dir: -1, time: 3.5 },
+    { angle: -2.2, dist: 220, scale: 2.3, dir: 1, time: 4 },
+  ];
+  for (let i = 0; i < wolves.length; i++) {
+    const w = wolves[i];
+    const s = spots[i];
+    w.x = px + Math.cos(s.angle) * s.dist;
+    w.y = py + Math.sin(s.angle) * s.dist;
+    w.mood = 'CIRCLING';
+    w.moodTime = s.time;
+    w.circleAngle = s.angle;
+    w.circleDir = s.dir;
+    w.drawScale = s.scale;
+  }
+
+  setTrader(state, true, 'Fine pelts, friend. The night comes fast.', 99);
+  setRabbit(state, camp.x - 180, camp.y + 150);
+  setObjectives(state, { wood: 8, fire: 1, shelter: 1, survive: 0 });
+  state.toasts = [
+    toast('Built Lean-to! Shelter keeps you warm', '#7ddb7d'),
+    toast('Old Fen arrived with rare goods', '#ff9a3c'),
+  ];
+  state.particles = makeParticles('ember', camp.x, camp.y, 20);
+  followCamera(state);
+}
+
+function stageDawn(state) {
+  const camp = state.world.camp;
+  state.night = 2;
+  state.dayTime = 0.02 * DAY_LENGTH_S;
+  state.event = null;
+  state.eventApplied = false;
+  state.mode = 'results';
+  state.previousMode = 'play';
+  state.time = state.dayTime;
+
+  setVitals(state, 74, 58, 66);
+  setInventory(state, { wood: 11, stone: 7, berries: 4, mushroom: 2, fiber: 4, flint: 2, fish: 3, herbs: 2, resin: 2, bone: 3 });
+  setGear(state, 780, 2, true, 1);
+  state.player.x = camp.x + 40;
+  state.player.y = camp.y + 30;
   state.aimAngle = -Math.PI / 2;
+  state.player.swing = 0;
+  state.player.facing = 1;
+
   placeStructure(state, 'campfire');
   state.fire.fuel = 34;
+  state.fire.lit = true;
   placeStructure(state, 'leanto');
   placeStructure(state, 'spikewall');
   placeStructure(state, 'palisade');
   placeStructure(state, 'fishtrap');
+
   state.wolves = [];
+  state.wolvesSpawned = false;
   state.wolvesDriven = 2;
   state.wolvesSlain = 1;
   state.nightsSurvived = 1;
   state.lastNightPoints = 780;
   state.scoreHistory = [{ night: 1, points: 780 }];
-  state.gatheredTotal = { wood: 24, stone: 11, berries: 9 };
+  state.gatheredTotal = { wood: 24, stone: 11, berries: 9, mushroom: 0, fiber: 0, flint: 0, fish: 0, herbs: 0, resin: 0, bone: 0 };
   state.crafted = { campfire: 1, leanto: 1, spikewall: 1, palisade: 1, torch: 1, stoneaxe: 1 };
-  state.mode = 'results';
-  state.trader.arrived = false;
-  state.rabbit.x = state.world.camp.x - 160; state.rabbit.y = state.world.camp.y - 120;
-  seedParticles(state, 'firefly');
-  return 'dawn';
+
+  setTrader(state, false, null, 0);
+  setRabbit(state, camp.x - 160, camp.y - 120);
+  setObjectives(state, { wood: 8, fire: 1, shelter: 1, survive: 1 });
+  state.toasts = [];
+  state.particles = makeParticles('firefly', camp.x, camp.y, 22);
+  followCamera(state);
 }
 
-// A few ambient particles so the staged frame is alive, not frozen.
-function seedParticles(state, kind) {
-  const camp = state.world.camp;
-  for (let i = 0; i < 24; i++) {
-    state.particles.push({
-      kind,
-      x: camp.x - 300 + Math.random() * 600,
-      y: camp.y - 200 + Math.random() * 400,
-      seed: Math.random() * 6,
-      life: 0.6 + Math.random() * 0.4,
-    });
-  }
+export function applyShot(state, shot) {
+  common(state);
+  if (shot === 'night') stageNight(state);
+  else if (shot === 'day') stageDay(state);
+  else if (shot === 'dusk') stageDusk(state);
+  else if (shot === 'dawn') stageDawn(state);
+  else stageNight(state);
+  state.time = state.dayTime;
+  return shot;
 }
